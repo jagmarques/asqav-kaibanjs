@@ -5,11 +5,12 @@
  */
 
 class AsqavClient {
-  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName }) {
+  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = false }) {
     this.apiKey = apiKey || process.env.ASQAV_API_KEY;
     this.baseUrl = baseUrl;
     this.agentId = null;
     this.agentName = agentName || 'kaibanjs-agent';
+    this.failClosed = failClosed;
   }
 
   async init() {
@@ -30,8 +31,12 @@ class AsqavClient {
         headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
         body: JSON.stringify({ action_type: actionType, context })
       });
+      if (!res.ok) {
+        throw new Error(`Asqav sign failed (HTTP ${res.status})`);
+      }
       return await res.json();
     } catch (err) {
+      if (this.failClosed) throw err;
       console.warn('Asqav signing failed (fail-open):', err.message);
       return null;
     }
@@ -45,11 +50,17 @@ class AsqavClient {
         body: JSON.stringify({ action_type: actionType })
       });
       if (!res.ok) {
+        if (this.failClosed) {
+          return { cleared: false, explanation: `Preflight unavailable (HTTP ${res.status}), fail-closed` };
+        }
         console.warn(`Asqav preflight unavailable (HTTP ${res.status}) - skipping, returning cleared=true`);
         return { cleared: true, explanation: `Preflight unavailable (HTTP ${res.status}), fail-open` };
       }
       return await res.json();
     } catch (err) {
+      if (this.failClosed) {
+        return { cleared: false, explanation: 'Preflight unavailable, fail-closed' };
+      }
       console.warn('Asqav preflight unavailable - skipping, returning cleared=true:', err.message);
       return { cleared: true, explanation: 'Preflight unavailable, fail-open' };
     }

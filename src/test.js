@@ -1,4 +1,4 @@
-const { describe, it } = require('node:test');
+const { describe, it, afterEach } = require('node:test');
 const assert = require('node:assert');
 const { AsqavClient, createAsqavMiddleware, subscribeToTeam } = require('./index');
 
@@ -40,5 +40,51 @@ describe('createAsqavMiddleware', () => {
 describe('subscribeToTeam', () => {
   it('should be a function', () => {
     assert.strictEqual(typeof subscribeToTeam, 'function');
+  });
+});
+
+describe('failClosed', () => {
+  const origFetch = global.fetch;
+  afterEach(() => { global.fetch = origFetch; });
+
+  function client(failClosed) {
+    const c = new AsqavClient({ apiKey: 'sk_test', failClosed });
+    c.agentId = 'agent1';
+    return c;
+  }
+  const http500 = async () => ({ ok: false, status: 500, json: async () => ({}) });
+  const netErr = async () => { throw new Error('network down'); };
+
+  it('sign HTTP 500 rejects when failClosed', async () => {
+    global.fetch = http500;
+    await assert.rejects(() => client(true).sign('task:complete', {}), /HTTP 500/);
+  });
+
+  it('sign HTTP 500 returns null when fail-open', async () => {
+    global.fetch = http500;
+    assert.strictEqual(await client(false).sign('task:complete', {}), null);
+  });
+
+  it('sign network error rejects when failClosed', async () => {
+    global.fetch = netErr;
+    await assert.rejects(() => client(true).sign('task:complete', {}), /network down/);
+  });
+
+  it('preflight HTTP 500 clears=false when failClosed', async () => {
+    global.fetch = http500;
+    const r = await client(true).preflight('data:delete');
+    assert.strictEqual(r.cleared, false);
+  });
+
+  it('preflight HTTP 500 clears=true when fail-open', async () => {
+    global.fetch = http500;
+    const r = await client(false).preflight('data:delete');
+    assert.strictEqual(r.cleared, true);
+  });
+
+  it('preflight network error clears=false when failClosed', async () => {
+    global.fetch = netErr;
+    const r = await client(true).preflight('data:delete');
+    assert.strictEqual(r.cleared, false);
   });
 });
