@@ -42,3 +42,85 @@ describe('subscribeToTeam', () => {
     assert.strictEqual(typeof subscribeToTeam, 'function');
   });
 });
+
+describe('fail-closed behaviour', () => {
+  const origFetch = global.fetch;
+  const client = (opts = {}) => {
+    const c = new AsqavClient({ apiKey: 'sk_test', ...opts });
+    c.agentId = 'agent-1';
+    return c;
+  };
+  const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+
+  it('defaults failClosed to true and respects explicit false only', () => {
+    assert.strictEqual(client().failClosed, true);
+    assert.strictEqual(client({ failClosed: false }).failClosed, false);
+  });
+
+  it('HTTP 500 sign blocks', async () => {
+    global.fetch = async () => jsonRes(500, { error: 'boom' });
+    try {
+      await assert.rejects(() => client().sign('task:complete', {}), /HTTP 500/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('network throw with failClosed blocks sign', async () => {
+    global.fetch = async () => { throw new Error('ECONNREFUSED'); };
+    try {
+      await assert.rejects(() => client().sign('task:complete', {}), /ECONNREFUSED/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('missing receipt blocks sign when failClosed', async () => {
+    global.fetch = async () => jsonRes(200, { ok: true });
+    try {
+      await assert.rejects(() => client().sign('task:complete', {}), /missing receipt/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('sign returns receipt on success', async () => {
+    global.fetch = async () => jsonRes(200, { receipt: { id: 'r1' } });
+    try {
+      const data = await client().sign('task:complete', {});
+      assert.strictEqual(data.receipt.id, 'r1');
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('explicit failClosed=false keeps sign fail-open on HTTP 500', async () => {
+    global.fetch = async () => jsonRes(500, { error: 'boom' });
+    try {
+      assert.strictEqual(await client({ failClosed: false }).sign('task:complete', {}), null);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('deny policyDecision blocks preflight', async () => {
+    global.fetch = async () => jsonRes(200, { cleared: true, policyDecision: 'deny' });
+    try {
+      const result = await client().preflight('task:complete');
+      assert.strictEqual(result.cleared, false);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('permit policyDecision passes preflight', async () => {
+    global.fetch = async () => jsonRes(200, { cleared: true, policyDecision: 'permit' });
+    try {
+      const result = await client().preflight('task:complete');
+      assert.strictEqual(result.cleared, true);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('preflight HTTP 500 blocks when failClosed, clears when failClosed=false', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      assert.strictEqual((await client().preflight('task:complete')).cleared, false);
+      assert.strictEqual((await client({ failClosed: false }).preflight('task:complete')).cleared, true);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('preflight network throw blocks when failClosed', async () => {
+    global.fetch = async () => { throw new Error('ECONNREFUSED'); };
+    try {
+      assert.strictEqual((await client().preflight('task:complete')).cleared, false);
+    } finally { global.fetch = origFetch; }
+  });
+});
