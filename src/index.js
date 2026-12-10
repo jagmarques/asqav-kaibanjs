@@ -86,25 +86,38 @@ class AsqavClient {
  * Zustand-compatible KaibanJS middleware that signs task status transitions
  * via the Asqav API on every store mutation. See README for a worked example.
  */
+function transitionContexts(prevTasks, tasks) {
+  const transitions = [];
+  for (const task of tasks || []) {
+    const prevTask = prevTasks?.find(t => t.id === task.id);
+    if (prevTask && prevTask.status !== task.status) {
+      transitions.push({
+        task_id: task.id,
+        from: prevTask.status,
+        to: task.status,
+        agent: task.agent?.name || 'unknown'
+      });
+    }
+  }
+  return transitions;
+}
+
 function createAsqavMiddleware(client) {
   return (config) => (set, get, api) => config((args) => {
     const prevState = get();
     set(args);
     const nextState = get();
 
-    if (nextState.tasks) {
-      for (const task of nextState.tasks) {
-        const prevTask = prevState.tasks?.find(t => t.id === task.id);
-        if (prevTask && prevTask.status !== task.status) {
-          client.sign('task:transition', {
-            task_id: task.id,
-            from: prevTask.status,
-            to: task.status,
-            agent: task.agent?.name || 'unknown'
-          }).catch(() => {});
-        }
+    const transitions = transitionContexts(prevState.tasks, nextState.tasks);
+    if (!transitions.length) return undefined;
+    return Promise.all(transitions.map(t => client.sign('task:transition', t))).catch((err) => {
+      if (client.failClosed === false) {
+        console.warn('Asqav signing failed (fail-open):', err.message);
+        return;
       }
-    }
+      set(prevState, true);
+      console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
+    });
   }, get, api);
 }
 
@@ -114,21 +127,26 @@ function createAsqavMiddleware(client) {
  */
 function subscribeToTeam(team, client) {
   const store = team.useStore();
+  let rollingBack = false;
   store.subscribe(
     (state) => state.tasks,
     (tasks, prevTasks) => {
-      if (!tasks || !prevTasks) return;
-      for (const task of tasks) {
-        const prev = prevTasks.find(t => t.id === task.id);
-        if (prev && prev.status !== task.status) {
-          client.sign('task:transition', {
-            task_id: task.id,
-            from: prev.status,
-            to: task.status,
-            agent: task.agent?.name || 'unknown'
-          }).catch(() => {});
+      if (rollingBack || !tasks || !prevTasks) return undefined;
+      const transitions = transitionContexts(prevTasks, tasks);
+      if (!transitions.length) return undefined;
+      return Promise.all(transitions.map(t => client.sign('task:transition', t))).catch((err) => {
+        if (client.failClosed === false) {
+          console.warn('Asqav signing failed (fail-open):', err.message);
+          return;
         }
-      }
+        rollingBack = true;
+        try {
+          store.setState({ tasks: prevTasks });
+        } finally {
+          rollingBack = false;
+        }
+        console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
+      });
     }
   );
 }

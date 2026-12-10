@@ -124,3 +124,98 @@ describe('fail-closed behaviour', () => {
     } finally { global.fetch = origFetch; }
   });
 });
+
+describe('fail-closed integration paths', () => {
+  const origFetch = global.fetch;
+  const todo = [{ id: 't1', status: 'todo', agent: { name: 'a' } }];
+  const done = [{ id: 't1', status: 'done', agent: { name: 'a' } }];
+  const client = (opts = {}) => {
+    const c = new AsqavClient({ apiKey: 'sk_test', ...opts });
+    c.agentId = 'agent-1';
+    return c;
+  };
+  const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+
+  const middlewareStore = (c) => {
+    let state = { tasks: todo.map(t => ({ ...t })) };
+    const rawSet = (partial, replace) => {
+      const nxt = typeof partial === 'function' ? partial(state) : partial;
+      state = replace ? nxt : { ...state, ...nxt };
+    };
+    let wrappedSet;
+    createAsqavMiddleware(c)((set) => { wrappedSet = set; return {}; })(rawSet, () => state, {});
+    return { set: (tasks) => wrappedSet({ tasks }), status: () => state.tasks[0].status };
+  };
+
+  it('middleware rolls back transition when sign fails fail-closed', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const store = middlewareStore(client());
+      await store.set(done);
+      assert.strictEqual(store.status(), 'todo');
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('middleware keeps transition when sign succeeds', async () => {
+    global.fetch = async () => jsonRes(200, { receipt: { id: 'r1' } });
+    try {
+      const store = middlewareStore(client());
+      await store.set(done);
+      assert.strictEqual(store.status(), 'done');
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('middleware keeps transition when failClosed=false and sign fails', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const store = middlewareStore(client({ failClosed: false }));
+      await store.set(done);
+      assert.strictEqual(store.status(), 'done');
+    } finally { global.fetch = origFetch; }
+  });
+
+  const subscribeStore = (c) => {
+    let state = { tasks: todo.map(t => ({ ...t })) };
+    let listener;
+    const store = {
+      subscribe(sel, cb) { listener = cb; },
+      setState(p) {
+        const prev = state.tasks;
+        state = { ...state, ...p };
+        if (listener && state.tasks !== prev) return listener(state.tasks, prev);
+        return undefined;
+      }
+    };
+    subscribeToTeam({ useStore: () => store }, c);
+    return { setState: (tasks) => store.setState({ tasks }), status: () => state.tasks[0].status };
+  };
+
+  it('subscribe rolls back transition when sign fails fail-closed, without re-signing rollback', async () => {
+    let calls = 0;
+    global.fetch = async () => { calls += 1; return jsonRes(500, {}); };
+    try {
+      const store = subscribeStore(client());
+      await store.setState(done);
+      assert.strictEqual(store.status(), 'todo');
+      assert.strictEqual(calls, 1);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('subscribe keeps transition when sign succeeds', async () => {
+    global.fetch = async () => jsonRes(200, { receipt: { id: 'r1' } });
+    try {
+      const store = subscribeStore(client());
+      await store.setState(done);
+      assert.strictEqual(store.status(), 'done');
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('subscribe keeps transition when failClosed=false and sign fails', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const store = subscribeStore(client({ failClosed: false }));
+      await store.setState(done);
+      assert.strictEqual(store.status(), 'done');
+    } finally { global.fetch = origFetch; }
+  });
+});
