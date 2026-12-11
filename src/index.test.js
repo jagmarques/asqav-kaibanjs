@@ -71,7 +71,7 @@ describe('fail-closed behaviour', () => {
     } finally { global.fetch = origFetch; }
   });
 
-  it('missing signature_id blocks sign when failClosed', async () => {
+  it('negctl: missing signature_id blocks sign when failClosed', async () => {
     global.fetch = async () => jsonRes(200, { ok: true });
     try {
       await assert.rejects(() => client().sign('task:complete', {}), /missing signature_id/);
