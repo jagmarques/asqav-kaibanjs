@@ -2,6 +2,14 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const { AsqavClient, createAsqavMiddleware, subscribeToTeam } = require('./index');
 
+const origFetch = global.fetch;
+const client = (opts = {}) => {
+  const c = new AsqavClient({ apiKey: 'sk_test', ...opts });
+  c.agentId = 'agent-1';
+  return c;
+};
+const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+
 describe('AsqavClient', () => {
   it('should initialize with defaults', () => {
     const client = new AsqavClient({ apiKey: 'sk_test' });
@@ -44,14 +52,6 @@ describe('subscribeToTeam', () => {
 });
 
 describe('fail-closed behaviour', () => {
-  const origFetch = global.fetch;
-  const client = (opts = {}) => {
-    const c = new AsqavClient({ apiKey: 'sk_test', ...opts });
-    c.agentId = 'agent-1';
-    return c;
-  };
-  const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
-
   it('defaults failClosed to true and respects explicit false only', () => {
     assert.strictEqual(client().failClosed, true);
     assert.strictEqual(client({ failClosed: false }).failClosed, false);
@@ -71,18 +71,18 @@ describe('fail-closed behaviour', () => {
     } finally { global.fetch = origFetch; }
   });
 
-  it('missing receipt blocks sign when failClosed', async () => {
+  it('missing signature_id blocks sign when failClosed', async () => {
     global.fetch = async () => jsonRes(200, { ok: true });
     try {
-      await assert.rejects(() => client().sign('task:complete', {}), /missing receipt/);
+      await assert.rejects(() => client().sign('task:complete', {}), /missing signature_id/);
     } finally { global.fetch = origFetch; }
   });
 
-  it('sign returns receipt on success', async () => {
-    global.fetch = async () => jsonRes(200, { receipt: { id: 'r1' } });
+  it('sign returns signature_id on success', async () => {
+    global.fetch = async () => jsonRes(200, { signature_id: 'sig_1', signature: 'abc' });
     try {
       const data = await client().sign('task:complete', {});
-      assert.strictEqual(data.receipt.id, 'r1');
+      assert.strictEqual(data.signature_id, 'sig_1');
     } finally { global.fetch = origFetch; }
   });
 
@@ -93,19 +93,27 @@ describe('fail-closed behaviour', () => {
     } finally { global.fetch = origFetch; }
   });
 
-  it('deny policyDecision blocks preflight', async () => {
-    global.fetch = async () => jsonRes(200, { cleared: true, policyDecision: 'deny' });
+  it('cleared:false blocks preflight', async () => {
+    global.fetch = async () => jsonRes(200, { cleared: false, explanation: 'Blocked: action not permitted' });
     try {
       const result = await client().preflight('task:complete');
       assert.strictEqual(result.cleared, false);
     } finally { global.fetch = origFetch; }
   });
 
-  it('permit policyDecision passes preflight', async () => {
-    global.fetch = async () => jsonRes(200, { cleared: true, policyDecision: 'permit' });
+  it('cleared:true passes preflight', async () => {
+    global.fetch = async () => jsonRes(200, { cleared: true, explanation: 'Allowed' });
     try {
       const result = await client().preflight('task:complete');
       assert.strictEqual(result.cleared, true);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('missing cleared verdict blocks preflight', async () => {
+    global.fetch = async () => jsonRes(200, { explanation: 'no verdict here' });
+    try {
+      const result = await client().preflight('task:complete');
+      assert.strictEqual(result.cleared, false);
     } finally { global.fetch = origFetch; }
   });
 
@@ -126,25 +134,23 @@ describe('fail-closed behaviour', () => {
 });
 
 describe('fail-closed integration paths', () => {
-  const origFetch = global.fetch;
   const todo = [{ id: 't1', status: 'todo', agent: { name: 'a' } }];
   const done = [{ id: 't1', status: 'done', agent: { name: 'a' } }];
-  const client = (opts = {}) => {
-    const c = new AsqavClient({ apiKey: 'sk_test', ...opts });
-    c.agentId = 'agent-1';
-    return c;
-  };
-  const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
-  const middlewareStore = (c) => {
-    let state = { tasks: todo.map(t => ({ ...t })) };
+  const middlewareStore = (c, initial = todo) => {
+    let state = { tasks: initial.map(t => ({ ...t })) };
     const rawSet = (partial, replace) => {
       const nxt = typeof partial === 'function' ? partial(state) : partial;
       state = replace ? nxt : { ...state, ...nxt };
     };
     let wrappedSet;
     createAsqavMiddleware(c)((set) => { wrappedSet = set; return {}; })(rawSet, () => state, {});
-    return { set: (tasks) => wrappedSet({ tasks }), status: () => state.tasks[0].status };
+    return {
+      set: (tasks) => wrappedSet({ tasks }),
+      setTasks: (tasks) => wrappedSet({ tasks }),
+      status: () => state.tasks[0].status,
+      tasks: () => state.tasks.map(t => ({ ...t }))
+    };
   };
 
   it('middleware rolls back transition when sign fails fail-closed', async () => {
@@ -157,7 +163,7 @@ describe('fail-closed integration paths', () => {
   });
 
   it('middleware keeps transition when sign succeeds', async () => {
-    global.fetch = async () => jsonRes(200, { receipt: { id: 'r1' } });
+    global.fetch = async () => jsonRes(200, { signature_id: 'sig_1', signature: 'abc' });
     try {
       const store = middlewareStore(client());
       await store.set(done);
@@ -174,20 +180,26 @@ describe('fail-closed integration paths', () => {
     } finally { global.fetch = origFetch; }
   });
 
-  const subscribeStore = (c) => {
-    let state = { tasks: todo.map(t => ({ ...t })) };
+  const subscribeStore = (c, initial = todo) => {
+    let state = { tasks: initial.map(t => ({ ...t })) };
     let listener;
     const store = {
       subscribe(sel, cb) { listener = cb; },
+      getState: () => state,
       setState(p) {
         const prev = state.tasks;
-        state = { ...state, ...p };
+        const partial = typeof p === 'function' ? p(state) : p;
+        state = { ...state, ...partial };
         if (listener && state.tasks !== prev) return listener(state.tasks, prev);
         return undefined;
       }
     };
     subscribeToTeam({ useStore: () => store }, c);
-    return { setState: (tasks) => store.setState({ tasks }), status: () => state.tasks[0].status };
+    return {
+      setState: (tasks) => store.setState({ tasks }),
+      status: () => state.tasks[0].status,
+      tasks: () => state.tasks.map(t => ({ ...t }))
+    };
   };
 
   it('subscribe rolls back transition when sign fails fail-closed, without re-signing rollback', async () => {
@@ -202,7 +214,7 @@ describe('fail-closed integration paths', () => {
   });
 
   it('subscribe keeps transition when sign succeeds', async () => {
-    global.fetch = async () => jsonRes(200, { receipt: { id: 'r1' } });
+    global.fetch = async () => jsonRes(200, { signature_id: 'sig_1', signature: 'abc' });
     try {
       const store = subscribeStore(client());
       await store.setState(done);
@@ -216,6 +228,77 @@ describe('fail-closed integration paths', () => {
       const store = subscribeStore(client({ failClosed: false }));
       await store.setState(done);
       assert.strictEqual(store.status(), 'done');
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('middleware rollback preserves a second task changed while the first sign was in flight', async () => {
+    const twoTodo = [
+      { id: 't1', status: 'todo', agent: { name: 'a' } },
+      { id: 't2', status: 'todo', agent: { name: 'a' } }
+    ];
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    global.fetch = async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      if (body.context.task_id === 't1') {
+        await firstGate;
+        return jsonRes(500, {});
+      }
+      return jsonRes(200, { signature_id: 'sig_2', signature: 'abc' });
+    };
+    try {
+      const store = middlewareStore(client(), twoTodo);
+      const first = store.set([
+        { id: 't1', status: 'done', agent: { name: 'a' } },
+        { id: 't2', status: 'todo', agent: { name: 'a' } }
+      ]);
+      const second = store.set([
+        { id: 't1', status: 'done', agent: { name: 'a' } },
+        { id: 't2', status: 'done', agent: { name: 'a' } }
+      ]);
+      await second;
+      releaseFirst();
+      await first;
+      const byId = Object.fromEntries(store.tasks().map(t => [t.id, t.status]));
+      assert.strictEqual(byId.t1, 'todo');
+      assert.strictEqual(byId.t2, 'done');
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('subscribe rollback preserves a second task changed while the first sign was in flight', async () => {
+    const twoTodo = [
+      { id: 't1', status: 'todo', agent: { name: 'a' } },
+      { id: 't2', status: 'todo', agent: { name: 'a' } }
+    ];
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    let calls = 0;
+    global.fetch = async (url, opts) => {
+      calls += 1;
+      const body = JSON.parse(opts.body);
+      if (body.context.task_id === 't1') {
+        await firstGate;
+        return jsonRes(500, {});
+      }
+      return jsonRes(200, { signature_id: 'sig_2', signature: 'abc' });
+    };
+    try {
+      const store = subscribeStore(client(), twoTodo);
+      const first = store.setState([
+        { id: 't1', status: 'done', agent: { name: 'a' } },
+        { id: 't2', status: 'todo', agent: { name: 'a' } }
+      ]);
+      const second = store.setState([
+        { id: 't1', status: 'done', agent: { name: 'a' } },
+        { id: 't2', status: 'done', agent: { name: 'a' } }
+      ]);
+      await second;
+      releaseFirst();
+      await first;
+      const byId = Object.fromEntries(store.tasks().map(t => [t.id, t.status]));
+      assert.strictEqual(byId.t1, 'todo');
+      assert.strictEqual(byId.t2, 'done');
+      assert.strictEqual(calls, 2);
     } finally { global.fetch = origFetch; }
   });
 });
