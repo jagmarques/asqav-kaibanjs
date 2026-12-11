@@ -60,7 +60,7 @@ KaibanJS manages agent workflows through a Zustand store with task status transi
 
 When a task status changes, it calls the Asqav API to sign the transition. Signing happens server-side with NIST FIPS 204 ML-DSA-65, so the agent never holds the signing key and cannot forge the resulting compliance receipt.
 
-Signing is fail-open. If the API is unreachable, your KaibanJS workflow continues without interruption.
+Signing is fail-closed by default (`failClosed: true`): if the API is unreachable or signing fails, the task transition is rolled back. Pass `failClosed: false` to `AsqavClient` to keep the old fail-open behaviour, where the workflow continues without interruption.
 
 ## Advanced: Zustand middleware
 
@@ -86,7 +86,8 @@ const receipt = await client.sign('task:complete', { task_id: '123', result: 'do
 
 // Optional preflight check before destructive actions.
 // Requires the cloud preflight endpoint to be enabled on your tier;
-// when unavailable, preflight returns { cleared: true } with a console.warn.
+// when unavailable, preflight returns { cleared: false } by default (fail-closed);
+// with failClosed: false it returns { cleared: true } instead, with a console.warn.
 const check = await client.preflight('data:delete');
 if (check.cleared) {
   // proceed

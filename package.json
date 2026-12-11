@@ -5,7 +5,7 @@
   "homepage": "https://asqav.com",
   "main": "src/index.js",
   "files": ["src/index.js", "README.md", "LICENSE", "CHANGELOG.md"],
-  "scripts": { "test": "node --test src/test.js" },
+  "scripts": { "test": "node --test src/index.test.js" },
   "keywords": ["asqav", "kaibanjs", "ai-governance", "audit-trail"],
   "author": "Asqav",
   "license": "Elastic-2.0",
