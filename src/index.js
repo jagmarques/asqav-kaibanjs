@@ -5,12 +5,13 @@
  */
 
 class AsqavClient {
-  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = true }) {
+  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = true, onError = null }) {
     this.apiKey = apiKey || process.env.ASQAV_API_KEY;
     this.baseUrl = baseUrl;
     this.agentId = null;
     this.agentName = agentName || 'kaibanjs-agent';
     this.failClosed = failClosed !== false;
+    this.onError = onError;
   }
 
   async init() {
@@ -19,7 +20,13 @@ class AsqavClient {
       headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
       body: JSON.stringify({ name: this.agentName })
     });
+    if (!res.ok) {
+      throw new Error(`Asqav agent init failed (HTTP ${res.status})`);
+    }
     const data = await res.json();
+    if (!data.agent_id) {
+      throw new Error('Asqav agent init failed: missing agent_id');
+    }
     this.agentId = data.agent_id;
     return this;
   }
@@ -111,12 +118,13 @@ function createAsqavMiddleware(client) {
     const transitions = transitionContexts(prevState.tasks, nextState.tasks);
     if (!transitions.length) return undefined;
     return Promise.all(transitions.map(t => client.sign('task:transition', t))).catch((err) => {
+      if (client.onError) client.onError(err);
       if (client.failClosed === false) {
         console.warn('Asqav signing failed (fail-open):', err.message);
         return;
       }
       set(prevState, true);
-      console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
+      console.error('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
     });
   }, get, api);
 }
@@ -135,6 +143,7 @@ function subscribeToTeam(team, client) {
       const transitions = transitionContexts(prevTasks, tasks);
       if (!transitions.length) return undefined;
       return Promise.all(transitions.map(t => client.sign('task:transition', t))).catch((err) => {
+        if (client.onError) client.onError(err);
         if (client.failClosed === false) {
           console.warn('Asqav signing failed (fail-open):', err.message);
           return;
@@ -145,7 +154,7 @@ function subscribeToTeam(team, client) {
         } finally {
           rollingBack = false;
         }
-        console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
+        console.error('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
       });
     }
   );
