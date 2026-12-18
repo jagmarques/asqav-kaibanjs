@@ -98,6 +98,39 @@ function transitionContexts(prevTasks, tasks) {
   return transitions;
 }
 
+async function signTransitions(client, transitions) {
+  const failures = [];
+  await Promise.all(transitions.map(async (t) => {
+    try {
+      await client.sign('task:transition', t);
+    } catch (err) {
+      failures.push({ t, err });
+    }
+  }));
+  if (failures.length && client.failClosed === false) {
+    failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-open):', err.message));
+    return [];
+  }
+  return failures;
+}
+
+function revertFailed(tasks, failures) {
+  let changed = false;
+  const reverted = (tasks || []).map((task) => {
+    const failed = failures.find(({ t }) => t.task_id === task.id);
+    if (failed && task.status === failed.t.to) {
+      changed = true;
+      return { ...task, status: failed.t.from };
+    }
+    return task;
+  });
+  return { tasks: reverted, changed };
+}
+
+function warnRolledBack(failures) {
+  failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message));
+}
+
 /**
  * Zustand-compatible KaibanJS middleware that signs task status transitions
  * via the Asqav API on every store mutation. See README for a worked example.
@@ -111,32 +144,13 @@ function createAsqavMiddleware(client) {
     const transitions = transitionContexts(prevState.tasks, nextState.tasks);
     if (!transitions.length) return undefined;
     return (async () => {
-      const failures = [];
-      await Promise.all(transitions.map(async (t) => {
-        try {
-          await client.sign('task:transition', t);
-        } catch (err) {
-          failures.push({ t, err });
-        }
-      }));
+      const failures = await signTransitions(client, transitions);
       if (!failures.length) return;
-      if (client.failClosed === false) {
-        failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-open):', err.message));
-        return;
-      }
       set((prev) => {
-        let changed = false;
-        const tasks = (prev.tasks || []).map((task) => {
-          const failed = failures.find(({ t }) => t.task_id === task.id);
-          if (failed && task.status === failed.t.to) {
-            changed = true;
-            return { ...task, status: failed.t.from };
-          }
-          return task;
-        });
+        const { tasks, changed } = revertFailed(prev.tasks, failures);
         return changed ? { tasks } : {};
       });
-      failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message));
+      warnRolledBack(failures);
     })();
   }, get, api);
 }
@@ -155,34 +169,18 @@ function subscribeToTeam(team, client) {
       const transitions = transitionContexts(prevTasks, tasks);
       if (!transitions.length) return undefined;
       return (async () => {
-        const failures = [];
-        await Promise.all(transitions.map(async (t) => {
-          try {
-            await client.sign('task:transition', t);
-          } catch (err) {
-            failures.push({ t, err });
-          }
-        }));
+        const failures = await signTransitions(client, transitions);
         if (!failures.length) return;
-        if (client.failClosed === false) {
-          failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-open):', err.message));
-          return;
-        }
-        const currentTasks = store.getState().tasks || [];
-        const rolledBack = currentTasks.map((task) => {
-          const failed = failures.find(({ t }) => t.task_id === task.id);
-          if (failed && task.status === failed.t.to) {
-            return { ...task, status: failed.t.from };
+        const { tasks: rolledBack, changed } = revertFailed(store.getState().tasks, failures);
+        if (changed) {
+          rollingBack = true;
+          try {
+            store.setState({ tasks: rolledBack });
+          } finally {
+            rollingBack = false;
           }
-          return task;
-        });
-        rollingBack = true;
-        try {
-          store.setState({ tasks: rolledBack });
-        } finally {
-          rollingBack = false;
         }
-        failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message));
+        warnRolledBack(failures);
       })();
     }
   );

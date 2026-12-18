@@ -147,7 +147,6 @@ describe('fail-closed integration paths', () => {
     createAsqavMiddleware(c)((set) => { wrappedSet = set; return {}; })(rawSet, () => state, {});
     return {
       set: (tasks) => wrappedSet({ tasks }),
-      setTasks: (tasks) => wrappedSet({ tasks }),
       status: () => state.tasks[0].status,
       tasks: () => state.tasks.map(t => ({ ...t }))
     };
@@ -196,7 +195,7 @@ describe('fail-closed integration paths', () => {
     };
     subscribeToTeam({ useStore: () => store }, c);
     return {
-      setState: (tasks) => store.setState({ tasks }),
+      set: (tasks) => store.setState({ tasks }),
       status: () => state.tasks[0].status,
       tasks: () => state.tasks.map(t => ({ ...t }))
     };
@@ -207,7 +206,7 @@ describe('fail-closed integration paths', () => {
     global.fetch = async () => { calls += 1; return jsonRes(500, {}); };
     try {
       const store = subscribeStore(client());
-      await store.setState(done);
+      await store.set(done);
       assert.strictEqual(store.status(), 'todo');
       assert.strictEqual(calls, 1);
     } finally { global.fetch = origFetch; }
@@ -217,7 +216,7 @@ describe('fail-closed integration paths', () => {
     global.fetch = async () => jsonRes(200, { signature_id: 'sig_1', signature: 'abc' });
     try {
       const store = subscribeStore(client());
-      await store.setState(done);
+      await store.set(done);
       assert.strictEqual(store.status(), 'done');
     } finally { global.fetch = origFetch; }
   });
@@ -226,79 +225,55 @@ describe('fail-closed integration paths', () => {
     global.fetch = async () => jsonRes(500, {});
     try {
       const store = subscribeStore(client({ failClosed: false }));
-      await store.setState(done);
+      await store.set(done);
       assert.strictEqual(store.status(), 'done');
     } finally { global.fetch = origFetch; }
   });
 
-  it('middleware rollback preserves a second task changed while the first sign was in flight', async () => {
-    const twoTodo = [
-      { id: 't1', status: 'todo', agent: { name: 'a' } },
-      { id: 't2', status: 'todo', agent: { name: 'a' } }
-    ];
-    let releaseFirst;
-    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
-    global.fetch = async (url, opts) => {
-      const body = JSON.parse(opts.body);
-      if (body.context.task_id === 't1') {
-        await firstGate;
-        return jsonRes(500, {});
-      }
-      return jsonRes(200, { signature_id: 'sig_2', signature: 'abc' });
-    };
-    try {
-      const store = middlewareStore(client(), twoTodo);
-      const first = store.set([
-        { id: 't1', status: 'done', agent: { name: 'a' } },
-        { id: 't2', status: 'todo', agent: { name: 'a' } }
-      ]);
-      const second = store.set([
-        { id: 't1', status: 'done', agent: { name: 'a' } },
-        { id: 't2', status: 'done', agent: { name: 'a' } }
-      ]);
-      await second;
-      releaseFirst();
-      await first;
-      const byId = Object.fromEntries(store.tasks().map(t => [t.id, t.status]));
-      assert.strictEqual(byId.t1, 'todo');
-      assert.strictEqual(byId.t2, 'done');
-    } finally { global.fetch = origFetch; }
-  });
+  const twoTodo = [
+    { id: 't1', status: 'todo', agent: { name: 'a' } },
+    { id: 't2', status: 'todo', agent: { name: 'a' } }
+  ];
+  const firstDone = [
+    { id: 't1', status: 'done', agent: { name: 'a' } },
+    { id: 't2', status: 'todo', agent: { name: 'a' } }
+  ];
+  const bothDone = [
+    { id: 't1', status: 'done', agent: { name: 'a' } },
+    { id: 't2', status: 'done', agent: { name: 'a' } }
+  ];
 
-  it('subscribe rollback preserves a second task changed while the first sign was in flight', async () => {
-    const twoTodo = [
-      { id: 't1', status: 'todo', agent: { name: 'a' } },
-      { id: 't2', status: 'todo', agent: { name: 'a' } }
-    ];
-    let releaseFirst;
-    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
-    let calls = 0;
+  const gateFirstSign = () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const counter = { calls: 0, release };
     global.fetch = async (url, opts) => {
-      calls += 1;
+      counter.calls += 1;
       const body = JSON.parse(opts.body);
       if (body.context.task_id === 't1') {
-        await firstGate;
+        await gate;
         return jsonRes(500, {});
       }
       return jsonRes(200, { signature_id: 'sig_2', signature: 'abc' });
     };
-    try {
-      const store = subscribeStore(client(), twoTodo);
-      const first = store.setState([
-        { id: 't1', status: 'done', agent: { name: 'a' } },
-        { id: 't2', status: 'todo', agent: { name: 'a' } }
-      ]);
-      const second = store.setState([
-        { id: 't1', status: 'done', agent: { name: 'a' } },
-        { id: 't2', status: 'done', agent: { name: 'a' } }
-      ]);
-      await second;
-      releaseFirst();
-      await first;
-      const byId = Object.fromEntries(store.tasks().map(t => [t.id, t.status]));
-      assert.strictEqual(byId.t1, 'todo');
-      assert.strictEqual(byId.t2, 'done');
-      assert.strictEqual(calls, 2);
-    } finally { global.fetch = origFetch; }
-  });
+    return counter;
+  };
+
+  for (const [name, makeStore] of [['middleware', middlewareStore], ['subscribe', subscribeStore]]) {
+    it(`${name} rollback preserves a second task changed while the first sign was in flight`, async () => {
+      const counter = gateFirstSign();
+      try {
+        const store = makeStore(client(), twoTodo);
+        const first = store.set(firstDone);
+        const second = store.set(bothDone);
+        await second;
+        counter.release();
+        await first;
+        const byId = Object.fromEntries(store.tasks().map(t => [t.id, t.status]));
+        assert.strictEqual(byId.t1, 'todo');
+        assert.strictEqual(byId.t2, 'done');
+        assert.strictEqual(counter.calls, 2);
+      } finally { global.fetch = origFetch; }
+    });
+  }
 });
