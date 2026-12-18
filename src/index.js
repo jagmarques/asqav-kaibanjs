@@ -70,6 +70,12 @@ class AsqavClient {
         console.warn('Asqav preflight response missing cleared verdict - blocking, returning cleared=false');
         return { ...data, cleared: false, explanation: data?.explanation || 'Blocked: preflight response missing cleared verdict, fail-closed' };
       }
+      const decision = [data.policyDecision, data.policy_decision, data.decision]
+        .find((v) => v !== undefined && String(v).toLowerCase() !== 'permit');
+      if (decision !== undefined) {
+        console.warn(`Asqav preflight policy decision ${String(decision)} - blocking, returning cleared=false`);
+        return { ...data, cleared: false, explanation: data.explanation || `Blocked by policy decision: ${String(decision)}` };
+      }
       return data;
     } catch (err) {
       if (this.failClosed) {

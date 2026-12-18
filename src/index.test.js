@@ -117,6 +117,24 @@ describe('fail-closed behaviour', () => {
     } finally { global.fetch = origFetch; }
   });
 
+  for (const key of ['policy_decision', 'policyDecision', 'decision']) {
+    for (const value of ['deny', 'review', 'DENY', '', null]) {
+      it(`${key}=${JSON.stringify(value)} with cleared:true blocks preflight, even when failClosed=false`, async () => {
+        global.fetch = async () => jsonRes(200, { cleared: true, [key]: value });
+        try {
+          assert.strictEqual((await client().preflight('task:complete')).cleared, false);
+          assert.strictEqual((await client({ failClosed: false }).preflight('task:complete')).cleared, false);
+        } finally { global.fetch = origFetch; }
+      });
+    }
+    it(`${key}=permit with cleared:true passes preflight`, async () => {
+      global.fetch = async () => jsonRes(200, { cleared: true, [key]: 'permit' });
+      try {
+        assert.strictEqual((await client().preflight('task:complete')).cleared, true);
+      } finally { global.fetch = origFetch; }
+    });
+  }
+
   it('preflight HTTP 500 blocks when failClosed, clears when failClosed=false', async () => {
     global.fetch = async () => jsonRes(500, {});
     try {
