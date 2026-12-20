@@ -8,7 +8,8 @@ Notable changes to asqav-kaibanjs. Format follows
 
 ### Changed (breaking)
 - Signing and preflight are now fail-closed by default (`failClosed: true`):
-  when signing fails, the task transition is rolled back, and an unavailable
+  when signing fails, the task goes back to its last signed status, also when
+  several of its transitions are being signed at once, and an unavailable
   preflight returns `cleared: false`. Pass `failClosed: false` to
   `AsqavClient` for the previous fail-open behaviour. This is a breaking
   change to the default behaviour.

@@ -104,37 +104,63 @@ function transitionContexts(prevTasks, tasks) {
   return transitions;
 }
 
-async function signTransitions(client, transitions) {
-  const failures = [];
-  await Promise.all(transitions.map(async (t) => {
+function beginSteps(inFlight, transitions) {
+  return transitions.map((t) => {
+    const entry = inFlight.get(t.task_id) || { signed: t.from, signedOrder: 0, order: 0, pending: 0 };
+    entry.order += 1;
+    entry.pending += 1;
+    entry.current = t.to;
+    entry.refused = false;
+    inFlight.set(t.task_id, entry);
+    return { t, entry, order: entry.order, signed: false };
+  });
+}
+
+function finishSteps(inFlight, steps, tasks) {
+  for (const { t, entry, order, signed } of steps) {
+    entry.pending -= 1;
+    if (!entry.pending) inFlight.delete(t.task_id);
+    if (!signed) {
+      entry.refused = entry.refused || order === entry.order;
+    } else if (order > entry.signedOrder) {
+      entry.signed = t.to;
+      entry.signedOrder = order;
+    }
+  }
+  const entries = new Map(steps.map(({ t, entry }) => [t.task_id, entry]));
+  const moved = new Set();
+  const next = (tasks || []).map((task) => {
+    const entry = entries.get(task.id);
+    if (!entry?.refused || task.status !== entry.current || entry.current === entry.signed) return task;
+    entry.current = entry.signed;
+    moved.add(task.id);
+    return { ...task, status: entry.signed };
+  });
+  return { tasks: next, moved };
+}
+
+/**
+ * Signs the transitions, then puts every task whose newest transition was refused
+ * on its last signed status. inFlight holds one entry per task with open signs.
+ */
+async function signTransitions(client, inFlight, transitions, readTasks, writeTasks) {
+  const steps = beginSteps(inFlight, transitions);
+  await Promise.all(steps.map(async (step) => {
     try {
-      await client.sign('task:transition', t);
+      await client.sign('task:transition', step.t);
+      step.signed = true;
     } catch (err) {
-      failures.push({ t, err });
+      step.err = err;
     }
   }));
-  if (failures.length && client.failClosed === false) {
-    failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-open):', err.message));
-    return [];
+  const { tasks, moved } = finishSteps(inFlight, steps, readTasks());
+  if (moved.size) writeTasks(tasks);
+  for (const { t, err } of steps.filter(({ signed }) => !signed)) {
+    const outcome = moved.has(t.task_id)
+      ? 'rolled back task transition'
+      : 'no rollback, task moved on or is at its last signed status';
+    console.warn(`Asqav signing failed (fail-closed): ${outcome}:`, err.message);
   }
-  return failures;
-}
-
-function revertFailed(tasks, failures) {
-  let changed = false;
-  const reverted = (tasks || []).map((task) => {
-    const failed = failures.find(({ t }) => t.task_id === task.id);
-    if (failed && task.status === failed.t.to) {
-      changed = true;
-      return { ...task, status: failed.t.from };
-    }
-    return task;
-  });
-  return { tasks: reverted, changed };
-}
-
-function warnRolledBack(failures) {
-  failures.forEach(({ err }) => console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message));
 }
 
 /**
@@ -142,23 +168,18 @@ function warnRolledBack(failures) {
  * via the Asqav API on every store mutation. See README for a worked example.
  */
 function createAsqavMiddleware(client) {
-  return (config) => (set, get, api) => config((args) => {
-    const prevState = get();
-    set(args);
-    const nextState = get();
+  return (config) => (set, get, api) => {
+    const inFlight = new Map();
+    return config((args) => {
+      const prevState = get();
+      set(args);
+      const nextState = get();
 
-    const transitions = transitionContexts(prevState.tasks, nextState.tasks);
-    if (!transitions.length) return undefined;
-    return (async () => {
-      const failures = await signTransitions(client, transitions);
-      if (!failures.length) return;
-      set((prev) => {
-        const { tasks, changed } = revertFailed(prev.tasks, failures);
-        return changed ? { tasks } : {};
-      });
-      warnRolledBack(failures);
-    })();
-  }, get, api);
+      const transitions = transitionContexts(prevState.tasks, nextState.tasks);
+      if (!transitions.length) return undefined;
+      return signTransitions(client, inFlight, transitions, () => get().tasks, (tasks) => set({ tasks }));
+    }, get, api);
+  };
 }
 
 /**
@@ -167,27 +188,23 @@ function createAsqavMiddleware(client) {
  */
 function subscribeToTeam(team, client) {
   const store = team.useStore();
+  const inFlight = new Map();
   let rollingBack = false;
+  const writeTasks = (tasks) => {
+    rollingBack = true;
+    try {
+      store.setState({ tasks });
+    } finally {
+      rollingBack = false;
+    }
+  };
   store.subscribe(
     (state) => state.tasks,
     (tasks, prevTasks) => {
       if (rollingBack || !tasks || !prevTasks) return undefined;
       const transitions = transitionContexts(prevTasks, tasks);
       if (!transitions.length) return undefined;
-      return (async () => {
-        const failures = await signTransitions(client, transitions);
-        if (!failures.length) return;
-        const { tasks: rolledBack, changed } = revertFailed(store.getState().tasks, failures);
-        if (changed) {
-          rollingBack = true;
-          try {
-            store.setState({ tasks: rolledBack });
-          } finally {
-            rollingBack = false;
-          }
-        }
-        warnRolledBack(failures);
-      })();
+      return signTransitions(client, inFlight, transitions, () => store.getState().tasks, writeTasks);
     }
   );
 }
