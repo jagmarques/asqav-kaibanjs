@@ -156,10 +156,11 @@ async function signTransitions(client, inFlight, transitions, readTasks, writeTa
   const { tasks, moved } = finishSteps(inFlight, steps, readTasks());
   if (moved.size) writeTasks(tasks);
   for (const { t, err } of steps.filter(({ signed }) => !signed)) {
-    const outcome = moved.has(t.task_id)
-      ? 'rolled back task transition'
-      : 'no rollback, task moved on or is at its last signed status';
-    console.warn(`Asqav signing failed (fail-closed): ${outcome}:`, err.message);
+    if (moved.has(t.task_id)) {
+      console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
+    } else {
+      console.warn('Asqav signing failed (fail-closed): no rollback, task moved on or is at its last signed status:', err.message);
+    }
   }
 }
 
