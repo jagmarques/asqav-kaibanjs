@@ -20,6 +20,21 @@ function connect(t, respond, options) {
   return { client, sent, warnings };
 }
 
+// Keeps each sign open until the test ends it; the first open sign of a key ends first.
+function heldSigns(t) {
+  const held = {};
+  const { client, warnings } = connect(t, ({ context }) => new Promise((resolve, reject) => {
+    (held[`${context.task_id}:${context.to}`] ??= []).push({ resolve, reject });
+  }));
+  const end = (sign, ok) => {
+    const { resolve, reject } = held[sign].shift();
+    if (ok) resolve(reply({ signature_id: `sig_${sign}` }));
+    else reject(new Error(`refused ${sign}`));
+    return new Promise((settled) => { setImmediate(settled); });
+  };
+  return { client, warnings, end };
+}
+
 // Behaves like a zustand store with subscribeWithSelector; keeps what listeners return so a test can await it.
 function makeStore(initial) {
   let state = initial;
@@ -57,6 +72,9 @@ function throughTeam(client, initial) {
 
 const board = (statuses) => Object.entries(statuses).map(([id, status]) => ({ id, status }));
 const statuses = (store) => Object.fromEntries(store.getState().tasks.map((task) => [task.id, task.status]));
+const rolledBack = (reason) => `Asqav signing failed (fail-closed): rolled back task transition: ${reason}`;
+const notRolledBack = (reason) =>
+  `Asqav signing failed (fail-closed): no rollback, task moved on or is at its last signed status: ${reason}`;
 const rollbackWarnings = (warnings) => warnings.filter((line) => line.includes('rolled back task transition'));
 
 describe('preflight verdict', () => {
@@ -131,9 +149,8 @@ describe('rollback of a batch', () => {
     assert.strictEqual(rollbackWarnings(warnings).length, 2);
   });
 
-  it('a fail-open client whose sign throws keeps every transition and warns for each', async (t) => {
-    const { client, warnings } = connect(t, () => reply({}), { failClosed: false });
-    client.sign = async (action, task) => { throw new Error(`no key for ${task.task_id}`); };
+  it('a fail-open client whose request throws keeps every transition and warns for each', async (t) => {
+    const { client, warnings } = connect(t, ({ context }) => { throw new Error(`no key for ${context.task_id}`); }, { failClosed: false });
     const { store, write } = throughMiddleware(client, before);
     await write({ tasks: after });
     assert.deepStrictEqual(statuses(store), { t1: 'done', t2: 'done' });
@@ -159,27 +176,115 @@ describe('task that moved on before its sign failed', () => {
   const firstStepFails = signUnless((task) => task.to === 'doing');
 
   it('middleware leaves the newer status and task list alone', async (t) => {
-    const { client } = connect(t, firstStepFails);
+    const { client, warnings } = connect(t, firstStepFails);
     const { store, write } = throughMiddleware(client, start);
     await Promise.all([write({ tasks: doing }), write({ tasks: done })]);
     assert.deepStrictEqual(statuses(store), { t1: 'done' });
     assert.strictEqual(store.getState().tasks, done);
+    assert.deepStrictEqual(rollbackWarnings(warnings), []);
+    assert.deepStrictEqual(warnings, [notRolledBack('Asqav signing failed (HTTP 503)')]);
   });
 
   it('team subscription leaves the newer status alone and writes nothing back', async (t) => {
-    const { client } = connect(t, firstStepFails);
+    const { client, warnings } = connect(t, firstStepFails);
     const { store, write } = throughTeam(client, start);
     await Promise.all([write({ tasks: doing }), write({ tasks: done })]);
     assert.deepStrictEqual(statuses(store), { t1: 'done' });
     assert.strictEqual(store.writes, 2);
+    assert.deepStrictEqual(rollbackWarnings(warnings), []);
+    assert.deepStrictEqual(warnings, [notRolledBack('Asqav signing failed (HTTP 503)')]);
   });
 
   it('middleware does not bring back a task list that was cleared', async (t) => {
-    const { client } = connect(t, firstStepFails);
+    const { client, warnings } = connect(t, firstStepFails);
     const { store, write } = throughMiddleware(client, start);
     const signing = write({ tasks: doing });
     write({ tasks: undefined });
     await signing;
     assert.strictEqual(store.getState().tasks, undefined);
+    assert.deepStrictEqual(rollbackWarnings(warnings), []);
+    assert.deepStrictEqual(warnings, [notRolledBack('Asqav signing failed (HTTP 503)')]);
   });
 });
+
+for (const [name, through] of [['middleware', throughMiddleware], ['team subscription', throughTeam]]) {
+  describe(`${name} with several signs in flight`, () => {
+    // Writes every step before any sign ends, then ends the signs in the given order.
+    async function race(t, steps, endings, start = { t1: 'todo' }) {
+      const { client, warnings, end } = heldSigns(t);
+      const { store, write } = through(client, { tasks: board(start) });
+      for (const step of steps) write({ tasks: board(step) });
+      const trail = [];
+      for (const [sign, ok] of endings) {
+        await end(sign, ok);
+        trail.push(statuses(store));
+      }
+      return { trail, warnings };
+    }
+    const twoSteps = [{ t1: 'doing' }, { t1: 'done' }];
+
+    it('NEGCTL: both signs refused, older first, ends in the last signed status', async (t) => {
+      const { trail, warnings } = await race(t, twoSteps, [['t1:doing', false], ['t1:done', false]]);
+      assert.deepStrictEqual(trail, [{ t1: 'done' }, { t1: 'todo' }]);
+      assert.deepStrictEqual(warnings, [notRolledBack('refused t1:doing'), rolledBack('refused t1:done')]);
+    });
+
+    it('both signs refused, newer first, never shows the unsigned middle status', async (t) => {
+      const { trail, warnings } = await race(t, twoSteps, [['t1:done', false], ['t1:doing', false]]);
+      assert.deepStrictEqual(trail, [{ t1: 'todo' }, { t1: 'todo' }]);
+      assert.deepStrictEqual(warnings, [rolledBack('refused t1:done'), notRolledBack('refused t1:doing')]);
+    });
+
+    it('only the older step signed ends in that step, whichever sign ends first', async (t) => {
+      const olderFirst = await race(t, twoSteps, [['t1:doing', true], ['t1:done', false]]);
+      assert.deepStrictEqual(olderFirst.trail, [{ t1: 'done' }, { t1: 'doing' }]);
+      assert.deepStrictEqual(olderFirst.warnings, [rolledBack('refused t1:done')]);
+      t.mock.restoreAll();
+      const newerFirst = await race(t, twoSteps, [['t1:done', false], ['t1:doing', true]]);
+      assert.deepStrictEqual(newerFirst.trail, [{ t1: 'todo' }, { t1: 'doing' }]);
+      assert.deepStrictEqual(newerFirst.warnings, [rolledBack('refused t1:done')]);
+    });
+
+    it('only the newer step signed keeps that step, whichever sign ends first', async (t) => {
+      for (const endings of [[['t1:doing', false], ['t1:done', true]], [['t1:done', true], ['t1:doing', false]]]) {
+        const { trail, warnings } = await race(t, twoSteps, endings);
+        assert.deepStrictEqual(trail, [{ t1: 'done' }, { t1: 'done' }]);
+        assert.deepStrictEqual(warnings, [notRolledBack('refused t1:doing')]);
+        t.mock.restoreAll();
+      }
+    });
+
+    it('an older sign that ends late does not replace a newer signed status', async (t) => {
+      const { trail, warnings } = await race(t, [...twoSteps, { t1: 'review' }, { t1: 'shipped' }],
+        [['t1:done', true], ['t1:doing', true], ['t1:review', false], ['t1:shipped', false]]);
+      assert.deepStrictEqual(trail.at(-1), { t1: 'done' });
+      assert.deepStrictEqual(warnings, [notRolledBack('refused t1:review'), rolledBack('refused t1:shipped')]);
+    });
+
+    it('a refused step is left alone when a newer step shows the same status', async (t) => {
+      const { trail, warnings } = await race(t, [{ t1: 'doing' }, { t1: 'todo' }, { t1: 'doing' }], [['t1:doing', false]]);
+      assert.deepStrictEqual(trail, [{ t1: 'doing' }]);
+      assert.deepStrictEqual(warnings, [notRolledBack('refused t1:doing')]);
+    });
+
+    it('a batch reports a rollback only for the task it changed', async (t) => {
+      const { trail, warnings } = await race(t, [{ t1: 'doing', t2: 'doing' }, { t1: 'done', t2: 'doing' }],
+        [['t1:doing', false], ['t2:doing', false]], { t1: 'todo', t2: 'todo' });
+      assert.deepStrictEqual(trail.at(-1), { t1: 'done', t2: 'todo' });
+      assert.deepStrictEqual(warnings, [notRolledBack('refused t1:doing'), rolledBack('refused t2:doing')]);
+    });
+
+    it('a task added again with the same id rolls back to its new start', async (t) => {
+      const { client, warnings, end } = heldSigns(t);
+      const { store, write } = through(client, { tasks: board({ t1: 'todo' }) });
+      write({ tasks: board({ t1: 'done' }) });
+      await end('t1:done', true);
+      write({ tasks: [] });
+      write({ tasks: board({ t1: 'todo' }) });
+      write({ tasks: board({ t1: 'doing' }) });
+      await end('t1:doing', false);
+      assert.deepStrictEqual(statuses(store), { t1: 'todo' });
+      assert.deepStrictEqual(warnings, [rolledBack('refused t1:doing')]);
+    });
+  });
+}
