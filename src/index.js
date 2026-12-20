@@ -14,6 +14,15 @@ class AsqavClient {
     this.onError = onError;
   }
 
+  _notifyError(err) {
+    if (typeof this.onError !== 'function') return;
+    try {
+      this.onError(err);
+    } catch (observerErr) {
+      console.error('Asqav onError callback failed:', observerErr);
+    }
+  }
+
   async init() {
     const res = await fetch(`${this.baseUrl}/agents`, {
       method: 'POST',
@@ -39,18 +48,15 @@ class AsqavClient {
         body: JSON.stringify({ action_type: actionType, context })
       });
       if (!res.ok) {
-        if (this.failClosed) throw new Error(`Asqav signing failed (HTTP ${res.status})`);
-        console.warn(`Asqav signing failed (HTTP ${res.status}, fail-open)`);
-        return null;
+        throw new Error(`Asqav signing failed (HTTP ${res.status})`);
       }
       const data = await res.json();
       if (!data?.receipt) {
-        if (this.failClosed) throw new Error('Asqav signing failed: missing receipt');
-        console.warn('Asqav signing failed: missing receipt (fail-open)');
-        return null;
+        throw new Error('Asqav signing failed: missing receipt');
       }
       return data;
     } catch (err) {
+      this._notifyError(err);
       if (this.failClosed) throw err;
       console.warn('Asqav signing failed (fail-open):', err.message);
       return null;
@@ -65,6 +71,7 @@ class AsqavClient {
         body: JSON.stringify({ action_type: actionType })
       });
       if (!res.ok) {
+        this._notifyError(new Error(`Asqav preflight unavailable (HTTP ${res.status})`));
         if (this.failClosed) {
           console.warn(`Asqav preflight unavailable (HTTP ${res.status}) - blocking, returning cleared=false`);
           return { cleared: false, explanation: `Preflight unavailable (HTTP ${res.status}), fail-closed` };
@@ -79,6 +86,7 @@ class AsqavClient {
       }
       return data;
     } catch (err) {
+      this._notifyError(err);
       if (this.failClosed) {
         console.warn('Asqav preflight unavailable - blocking, returning cleared=false:', err.message);
         return { cleared: false, explanation: 'Preflight unavailable, fail-closed' };
@@ -118,7 +126,6 @@ function createAsqavMiddleware(client) {
     const transitions = transitionContexts(prevState.tasks, nextState.tasks);
     if (!transitions.length) return undefined;
     return Promise.all(transitions.map(t => client.sign('task:transition', t))).catch((err) => {
-      if (client.onError) client.onError(err);
       if (client.failClosed === false) {
         console.warn('Asqav signing failed (fail-open):', err.message);
         return;
@@ -143,7 +150,6 @@ function subscribeToTeam(team, client) {
       const transitions = transitionContexts(prevTasks, tasks);
       if (!transitions.length) return undefined;
       return Promise.all(transitions.map(t => client.sign('task:transition', t))).catch((err) => {
-        if (client.onError) client.onError(err);
         if (client.failClosed === false) {
           console.warn('Asqav signing failed (fail-open):', err.message);
           return;

@@ -27,6 +27,46 @@ describe('AsqavClient', () => {
     assert.strictEqual(client.apiKey, 'sk_env_test');
     delete process.env.ASQAV_API_KEY;
   });
+
+  it('init throws on HTTP error and leaves agentId unset', async () => {
+    const origFetch = global.fetch;
+    global.fetch = async () => ({ ok: false, status: 500, json: async () => ({ error: 'boom' }) });
+    try {
+      const client = new AsqavClient({ apiKey: 'sk_test' });
+      await assert.rejects(() => client.init(), /Asqav agent init failed \(HTTP 500\)/);
+      assert.strictEqual(client.agentId, null);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('init throws when agent_id is missing', async () => {
+    const origFetch = global.fetch;
+    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ name: 'kaibanjs-agent' }) });
+    try {
+      const client = new AsqavClient({ apiKey: 'sk_test' });
+      await assert.rejects(() => client.init(), /missing agent_id/);
+      assert.strictEqual(client.agentId, null);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('init throws on HTTP error even when failClosed is false', async () => {
+    const origFetch = global.fetch;
+    global.fetch = async () => ({ ok: false, status: 500, json: async () => ({}) });
+    try {
+      const client = new AsqavClient({ apiKey: 'sk_test', failClosed: false });
+      await assert.rejects(() => client.init(), /Asqav agent init failed \(HTTP 500\)/);
+      assert.strictEqual(client.agentId, null);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('init sets agentId on success', async () => {
+    const origFetch = global.fetch;
+    global.fetch = async () => ({ ok: true, status: 200, json: async () => ({ agent_id: 'agent-9' }) });
+    try {
+      const client = new AsqavClient({ apiKey: 'sk_test' });
+      assert.strictEqual(await client.init(), client);
+      assert.strictEqual(client.agentId, 'agent-9');
+    } finally { global.fetch = origFetch; }
+  });
 });
 
 describe('createAsqavMiddleware', () => {
@@ -125,6 +165,108 @@ describe('fail-closed behaviour', () => {
   });
 });
 
+describe('onError reporting', () => {
+  const origFetch = global.fetch;
+  const jsonRes = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const tracked = (opts = {}) => {
+    const errors = [];
+    const c = new AsqavClient({ apiKey: 'sk_test', onError: (err) => { errors.push(err); }, ...opts });
+    c.agentId = 'agent-1';
+    return { client: c, errors };
+  };
+
+  it('sign HTTP error reports once in fail-closed and fail-open modes', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const closed = tracked();
+      await assert.rejects(() => closed.client.sign('task:complete', {}), /HTTP 500/);
+      assert.strictEqual(closed.errors.length, 1);
+      assert.match(closed.errors[0].message, /HTTP 500/);
+
+      const open = tracked({ failClosed: false });
+      assert.strictEqual(await open.client.sign('task:complete', {}), null);
+      assert.strictEqual(open.errors.length, 1);
+      assert.match(open.errors[0].message, /HTTP 500/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('sign missing receipt reports once in fail-open mode', async () => {
+    global.fetch = async () => jsonRes(200, { ok: true });
+    try {
+      const open = tracked({ failClosed: false });
+      assert.strictEqual(await open.client.sign('task:complete', {}), null);
+      assert.strictEqual(open.errors.length, 1);
+      assert.match(open.errors[0].message, /missing receipt/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('sign network throw reports once in fail-open mode', async () => {
+    global.fetch = async () => { throw new Error('ECONNREFUSED'); };
+    try {
+      const open = tracked({ failClosed: false });
+      assert.strictEqual(await open.client.sign('task:complete', {}), null);
+      assert.strictEqual(open.errors.length, 1);
+      assert.match(open.errors[0].message, /ECONNREFUSED/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('preflight HTTP error reports once in both modes', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const closed = tracked();
+      assert.strictEqual((await closed.client.preflight('task:complete')).cleared, false);
+      assert.strictEqual(closed.errors.length, 1);
+      assert.match(closed.errors[0].message, /HTTP 500/);
+
+      const open = tracked({ failClosed: false });
+      assert.strictEqual((await open.client.preflight('task:complete')).cleared, true);
+      assert.strictEqual(open.errors.length, 1);
+      assert.match(open.errors[0].message, /HTTP 500/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('preflight network throw reports once in both modes', async () => {
+    global.fetch = async () => { throw new Error('ECONNREFUSED'); };
+    try {
+      const closed = tracked();
+      assert.strictEqual((await closed.client.preflight('task:complete')).cleared, false);
+      assert.strictEqual(closed.errors.length, 1);
+
+      const open = tracked({ failClosed: false });
+      assert.strictEqual((await open.client.preflight('task:complete')).cleared, true);
+      assert.strictEqual(open.errors.length, 1);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('throwing onError is logged and does not replace the sign error in fail-closed mode', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    const logged = [];
+    const origError = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+    try {
+      let observed = 0;
+      const c = new AsqavClient({ apiKey: 'sk_test', onError: () => { observed += 1; throw new Error('observer boom'); } });
+      c.agentId = 'agent-1';
+      await assert.rejects(() => c.sign('task:complete', {}), /HTTP 500/);
+      assert.strictEqual(observed, 1);
+      assert.ok(logged.some(line => line.includes('onError callback failed')));
+    } finally { console.error = origError; global.fetch = origFetch; }
+  });
+
+  it('throwing onError leaves fail-open sign returning null', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      let observed = 0;
+      const c = new AsqavClient({ apiKey: 'sk_test', failClosed: false, onError: () => { observed += 1; throw new Error('observer boom'); } });
+      c.agentId = 'agent-1';
+      assert.strictEqual(await c.sign('task:complete', {}), null);
+      assert.strictEqual(observed, 1);
+    } finally { console.error = origError; global.fetch = origFetch; }
+  });
+});
+
 describe('fail-closed integration paths', () => {
   const origFetch = global.fetch;
   const todo = [{ id: 't1', status: 'todo', agent: { name: 'a' } }];
@@ -217,5 +359,83 @@ describe('fail-closed integration paths', () => {
       await store.setState(done);
       assert.strictEqual(store.status(), 'done');
     } finally { global.fetch = origFetch; }
+  });
+
+  it('middleware onError fires once on fail-closed rollback', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const errors = [];
+      const store = middlewareStore(client({ onError: (err) => errors.push(err) }));
+      await store.set(done);
+      assert.strictEqual(store.status(), 'todo');
+      assert.strictEqual(errors.length, 1);
+      assert.match(errors[0].message, /HTTP 500/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('middleware onError fires once in fail-open mode and transition is kept', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const errors = [];
+      const store = middlewareStore(client({ failClosed: false, onError: (err) => errors.push(err) }));
+      await store.set(done);
+      assert.strictEqual(store.status(), 'done');
+      assert.strictEqual(errors.length, 1);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('middleware rolls back and logs rollback via console.error when onError throws', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    const logged = [];
+    const origError = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+    try {
+      let observed = 0;
+      const store = middlewareStore(client({ onError: () => { observed += 1; throw new Error('observer boom'); } }));
+      await store.set(done);
+      assert.strictEqual(store.status(), 'todo');
+      assert.strictEqual(observed, 1);
+      assert.ok(logged.some(line => line.includes('onError callback failed')));
+      assert.ok(logged.some(line => line.includes('rolled back task transition')));
+    } finally { console.error = origError; global.fetch = origFetch; }
+  });
+
+  it('subscribe onError fires once on fail-closed rollback', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const errors = [];
+      const store = subscribeStore(client({ onError: (err) => errors.push(err) }));
+      await store.setState(done);
+      assert.strictEqual(store.status(), 'todo');
+      assert.strictEqual(errors.length, 1);
+      assert.match(errors[0].message, /HTTP 500/);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('subscribe onError fires once in fail-open mode and transition is kept', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    try {
+      const errors = [];
+      const store = subscribeStore(client({ failClosed: false, onError: (err) => errors.push(err) }));
+      await store.setState(done);
+      assert.strictEqual(store.status(), 'done');
+      assert.strictEqual(errors.length, 1);
+    } finally { global.fetch = origFetch; }
+  });
+
+  it('subscribe rolls back and logs rollback via console.error when onError throws', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    const logged = [];
+    const origError = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+    try {
+      let observed = 0;
+      const store = subscribeStore(client({ onError: () => { observed += 1; throw new Error('observer boom'); } }));
+      await store.setState(done);
+      assert.strictEqual(store.status(), 'todo');
+      assert.strictEqual(observed, 1);
+      assert.ok(logged.some(line => line.includes('onError callback failed')));
+      assert.ok(logged.some(line => line.includes('rolled back task transition')));
+    } finally { console.error = origError; global.fetch = origFetch; }
   });
 });
