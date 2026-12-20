@@ -5,12 +5,24 @@
  */
 
 class AsqavClient {
-  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = true }) {
+  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = true, onError = null }) {
     this.apiKey = apiKey || process.env.ASQAV_API_KEY;
     this.baseUrl = baseUrl;
     this.agentId = null;
     this.agentName = agentName || 'kaibanjs-agent';
     this.failClosed = failClosed !== false;
+    this.onError = onError;
+  }
+
+  _notifyError(err) {
+    if (typeof this.onError !== 'function') return;
+    try {
+      Promise.resolve(this.onError(err)).catch((observerErr) => {
+        console.error('Asqav onError callback failed:', observerErr);
+      });
+    } catch (observerErr) {
+      console.error('Asqav onError callback failed:', observerErr);
+    }
   }
 
   async init() {
@@ -19,7 +31,13 @@ class AsqavClient {
       headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
       body: JSON.stringify({ name: this.agentName })
     });
+    if (!res.ok) {
+      throw new Error(`Asqav agent init failed (HTTP ${res.status})`);
+    }
     const data = await res.json();
+    if (!data.agent_id) {
+      throw new Error('Asqav agent init failed: missing agent_id');
+    }
     this.agentId = data.agent_id;
     return this;
   }
@@ -32,18 +50,15 @@ class AsqavClient {
         body: JSON.stringify({ action_type: actionType, context })
       });
       if (!res.ok) {
-        if (this.failClosed) throw new Error(`Asqav signing failed (HTTP ${res.status})`);
-        console.warn(`Asqav signing failed (HTTP ${res.status}, fail-open)`);
-        return null;
+        throw new Error(`Asqav signing failed (HTTP ${res.status})`);
       }
       const data = await res.json();
       if (!data?.receipt) {
-        if (this.failClosed) throw new Error('Asqav signing failed: missing receipt');
-        console.warn('Asqav signing failed: missing receipt (fail-open)');
-        return null;
+        throw new Error('Asqav signing failed: missing receipt');
       }
       return data;
     } catch (err) {
+      this._notifyError(err);
       if (this.failClosed) throw err;
       console.warn('Asqav signing failed (fail-open):', err.message);
       return null;
@@ -58,6 +73,7 @@ class AsqavClient {
         body: JSON.stringify({ action_type: actionType })
       });
       if (!res.ok) {
+        this._notifyError(new Error(`Asqav preflight unavailable (HTTP ${res.status})`));
         if (this.failClosed) {
           console.warn(`Asqav preflight unavailable (HTTP ${res.status}) - blocking, returning cleared=false`);
           return { cleared: false, explanation: `Preflight unavailable (HTTP ${res.status}), fail-closed` };
@@ -72,6 +88,7 @@ class AsqavClient {
       }
       return data;
     } catch (err) {
+      this._notifyError(err);
       if (this.failClosed) {
         console.warn('Asqav preflight unavailable - blocking, returning cleared=false:', err.message);
         return { cleared: false, explanation: 'Preflight unavailable, fail-closed' };
@@ -116,7 +133,7 @@ function createAsqavMiddleware(client) {
         return;
       }
       set(prevState, true);
-      console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
+      console.error('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
     });
   }, get, api);
 }
@@ -145,7 +162,7 @@ function subscribeToTeam(team, client) {
         } finally {
           rollingBack = false;
         }
-        console.warn('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
+        console.error('Asqav signing failed (fail-closed): rolled back task transition:', err.message);
       });
     }
   );
