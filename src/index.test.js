@@ -149,7 +149,7 @@ describe('rollback of a batch', () => {
     assert.strictEqual(rollbackWarnings(warnings).length, 2);
   });
 
-  it('a fail-open client whose request throws keeps every transition and warns for each', async (t) => {
+  it('NEGCTL: a fail-open client whose request throws keeps every transition and warns for each', async (t) => {
     const { client, warnings } = connect(t, ({ context }) => { throw new Error(`no key for ${context.task_id}`); }, { failClosed: false });
     const { store, write } = throughMiddleware(client, before);
     await write({ tasks: after });
