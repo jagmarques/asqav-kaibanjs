@@ -195,6 +195,16 @@ describe('task that moved on before its sign failed', () => {
     assert.deepStrictEqual(warnings, [notRolledBack('Asqav signing failed (HTTP 503)')]);
   });
 
+  it('middleware leaves a status alone that was written past it', async (t) => {
+    const { client, warnings } = connect(t, firstStepFails);
+    const { store, write } = throughMiddleware(client, start);
+    const signing = write({ tasks: doing });
+    store.setState({ tasks: done });
+    await signing;
+    assert.strictEqual(store.getState().tasks, done);
+    assert.deepStrictEqual(warnings, [notRolledBack('Asqav signing failed (HTTP 503)')]);
+  });
+
   it('middleware does not bring back a task list that was cleared', async (t) => {
     const { client, warnings } = connect(t, firstStepFails);
     const { store, write } = throughMiddleware(client, start);
@@ -259,6 +269,13 @@ for (const [name, through] of [['middleware', throughMiddleware], ['team subscri
         [['t1:done', true], ['t1:doing', true], ['t1:review', false], ['t1:shipped', false]]);
       assert.deepStrictEqual(trail.at(-1), { t1: 'done' });
       assert.deepStrictEqual(warnings, [notRolledBack('refused t1:review'), rolledBack('refused t1:shipped')]);
+    });
+
+    it('a signed middle step is kept when the steps around it are refused first', async (t) => {
+      const { trail, warnings } = await race(t, [...twoSteps, { t1: 'review' }],
+        [['t1:review', false], ['t1:doing', false], ['t1:done', true]]);
+      assert.deepStrictEqual(trail, [{ t1: 'todo' }, { t1: 'todo' }, { t1: 'done' }]);
+      assert.deepStrictEqual(warnings, [rolledBack('refused t1:review'), notRolledBack('refused t1:doing')]);
     });
 
     it('a refused step is left alone when a newer step shows the same status', async (t) => {
