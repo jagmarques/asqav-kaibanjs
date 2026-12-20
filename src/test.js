@@ -438,4 +438,35 @@ describe('fail-closed integration paths', () => {
       assert.ok(logged.some(line => line.includes('rolled back task transition')));
     } finally { console.error = origError; global.fetch = origFetch; }
   });
+
+  it('logs async onError rejections on middleware and subscribe paths in both modes', async () => {
+    global.fetch = async () => jsonRes(500, {});
+    const logged = [];
+    const origError = console.error;
+    console.error = (...args) => logged.push(args.join(' '));
+    try {
+      for (const failClosed of [true, false]) {
+        for (const path of ['middleware', 'subscribe']) {
+          logged.length = 0;
+          let observed = 0;
+          const onError = () => {
+            observed += 1;
+            const rejection = Promise.reject(new Error('async observer boom'));
+            rejection.catch(() => {});
+            return rejection;
+          };
+          const store = path === 'middleware'
+            ? middlewareStore(client({ failClosed, onError }))
+            : subscribeStore(client({ failClosed, onError }));
+          await (path === 'middleware' ? store.set(done) : store.setState(done));
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.strictEqual(store.status(), failClosed ? 'todo' : 'done');
+          assert.strictEqual(observed, 1);
+          const label = `${path} failClosed=${failClosed}: ${logged.join(' | ')}`;
+          assert.ok(logged.some((line) => line.includes('onError callback failed')), label);
+          assert.ok(logged.some((line) => line.includes('async observer boom')), label);
+        }
+      }
+    } finally { console.error = origError; global.fetch = origFetch; }
+  });
 });

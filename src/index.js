@@ -17,7 +17,9 @@ class AsqavClient {
   _notifyError(err) {
     if (typeof this.onError !== 'function') return;
     try {
-      this.onError(err);
+      Promise.resolve(this.onError(err)).catch((observerErr) => {
+        console.error('Asqav onError callback failed:', observerErr);
+      });
     } catch (observerErr) {
       console.error('Asqav onError callback failed:', observerErr);
     }

@@ -60,7 +60,7 @@ KaibanJS manages agent workflows through a Zustand store with task status transi
 
 When a task status changes, it calls the Asqav API to sign the transition. Signing happens server-side with NIST FIPS 204 ML-DSA-65, so the agent never holds the signing key and cannot forge the resulting compliance receipt.
 
-Signing fails closed by default: sign errors roll back the task transition and preflight errors return `{ cleared: false }`. Pass `failClosed: false` to let sign errors return `null` and preflight errors return `{ cleared: true }` instead. Pass `onError` to observe sign and preflight failures in either mode; the callback receives the error, and an exception it throws is logged without changing the outcome. `init()` always throws on an HTTP error or a response without `agent_id`, whether `failClosed` is true or false. Middleware and team subscriptions sign after the store commit, so a refused signature rolls the transition back rather than preventing the local commit.
+Signing fails closed by default: sign errors roll back the task transition and preflight errors return `{ cleared: false }`. Pass `failClosed: false` to let sign errors return `null` and preflight errors return `{ cleared: true }` instead. Pass `onError` to observe sign and preflight failures in either mode; the callback receives the error, and an exception it throws or a returned promise that rejects is logged without changing the outcome. `init()` always throws on an HTTP error or a response without `agent_id`, whether `failClosed` is true or false. Middleware and team subscriptions sign after the store commit, so a refused signature rolls the transition back rather than preventing the local commit.
 
 ## Advanced: Zustand middleware
 
