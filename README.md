@@ -62,7 +62,7 @@ When a task status changes, it calls the Asqav API to sign the transition. Signi
 
 Signing is fail-closed by default (`failClosed: true`): if the API is unreachable or signing fails, the task goes back to its last signed status. Pass `failClosed: false` to `AsqavClient` to keep the old fail-open behaviour, where the workflow continues without interruption.
 
-Each request ends after `timeoutMs` (default 10000) and then counts as failed. `init()` throws on an HTTP error or an answer without an agent id, in both modes. A preflight answer that arrives but cannot be read returns `{ cleared: false }`, also with `failClosed: false`.
+Each request ends after `timeoutMs` (default 10000, a whole number from 1 to 2147483647) and then counts as failed. `init()` throws on an HTTP error or an answer without an agent id, in both modes. A preflight answer that arrives but cannot be read returns `{ cleared: false }`, also with `failClosed: false`.
 
 ## Advanced: Zustand middleware
 

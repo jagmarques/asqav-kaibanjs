@@ -5,13 +5,17 @@
  */
 
 const HEADER_SAFE_KEY = /^[\x21-\x7e]+$/;
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 const isText = (value) => typeof value === 'string' && value !== '';
 const isPermit = (decision) => typeof decision === 'string' && decision.toLowerCase() === 'permit';
 
 class AsqavClient {
   constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = true, timeoutMs = 10000 }) {
-    this.apiKey = apiKey || process.env.ASQAV_API_KEY;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
+      throw new Error(`Asqav timeoutMs must be a whole number from 1 to ${MAX_TIMEOUT_MS}`);
+    }
+    this.apiKey = String(apiKey || process.env.ASQAV_API_KEY || '').trim();
     this.baseUrl = baseUrl;
     this.agentId = null;
     this.agentName = agentName || 'kaibanjs-agent';
@@ -91,7 +95,7 @@ class AsqavClient {
       const decision = [data.policyDecision, data.policy_decision, data.decision]
         .find((v) => v !== undefined && !isPermit(v));
       if (decision !== undefined) {
-        const shown = typeof decision === 'string' ? decision : JSON.stringify(decision);
+        const shown = Object(decision) === decision ? 'not a text' : String(decision);
         console.warn(`Asqav preflight policy decision ${shown} - blocking, returning cleared=false`);
         return { ...data, cleared: false, explanation: data.explanation || `Blocked by policy decision: ${shown}` };
       }
