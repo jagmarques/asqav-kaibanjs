@@ -14,6 +14,20 @@ Notable changes to asqav-kaibanjs. Format follows
   `AsqavClient` for the previous fail-open behaviour. This is a breaking
   change to the default behaviour.
 
+### Added
+- `timeoutMs` option (default 10000): a server that does not answer no longer
+  holds `init`, `sign` or `preflight` open.
+- Seeded fuzz targets in `src/fuzz.js`, with a short run in `npm test`.
+
+### Fixed
+- `init()` throws on an HTTP error or an answer without an agent id, where it
+  went on with the agent id `undefined`.
+- `sign()` accepts only a non-empty text as `signature_id`.
+- `preflight()` blocks on an empty, cut-off or unreadable answer also with
+  `failClosed: false`, and on a policy decision that is not the text `permit`.
+- An API key that no HTTP header can carry is refused without the key in the
+  error message.
+
 ## [0.1.1]
 
 First release.

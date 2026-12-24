@@ -4,40 +4,56 @@
  * configured baseUrl; for client-side hash-only behaviour use @asqav/sdk.
  */
 
+const HEADER_SAFE_KEY = /^[\x21-\x7e]+$/;
+
+const isText = (value) => typeof value === 'string' && value !== '';
+const isPermit = (decision) => typeof decision === 'string' && decision.toLowerCase() === 'permit';
+
 class AsqavClient {
-  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = true }) {
+  constructor({ apiKey, baseUrl = 'https://api.asqav.com/api/v1', agentName, failClosed = true, timeoutMs = 10000 }) {
     this.apiKey = apiKey || process.env.ASQAV_API_KEY;
     this.baseUrl = baseUrl;
     this.agentId = null;
     this.agentName = agentName || 'kaibanjs-agent';
     this.failClosed = failClosed !== false;
+    this.timeoutMs = timeoutMs;
+  }
+
+  async post(path, body) {
+    if (!HEADER_SAFE_KEY.test(this.apiKey ?? '')) {
+      throw new Error('Asqav API key is missing or has characters that an HTTP header cannot carry');
+    }
+    return fetch(`${this.baseUrl}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeoutMs)
+    });
   }
 
   async init() {
-    const res = await fetch(`${this.baseUrl}/agents`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
-      body: JSON.stringify({ name: this.agentName })
-    });
-    const data = await res.json();
+    const res = await this.post('/agents', { name: this.agentName });
+    if (!res.ok) {
+      throw new Error(`Asqav agent init failed (HTTP ${res.status})`);
+    }
+    const data = await readJson(res, 'Asqav agent init failed');
+    if (!isText(data?.agent_id)) {
+      throw new Error('Asqav agent init failed: missing agent_id');
+    }
     this.agentId = data.agent_id;
     return this;
   }
 
   async sign(actionType, context = {}) {
     try {
-      const res = await fetch(`${this.baseUrl}/agents/${this.agentId}/sign`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
-        body: JSON.stringify({ action_type: actionType, context })
-      });
+      const res = await this.post(`/agents/${encodeURIComponent(this.agentId)}/sign`, { action_type: actionType, context });
       if (!res.ok) {
         if (this.failClosed) throw new Error(`Asqav signing failed (HTTP ${res.status})`);
         console.warn(`Asqav signing failed (HTTP ${res.status}, fail-open)`);
         return null;
       }
-      const data = await res.json();
-      if (!data?.signature_id) {
+      const data = await readJson(res, 'Asqav signing failed');
+      if (!isText(data?.signature_id)) {
         if (this.failClosed) throw new Error('Asqav signing failed: missing signature_id');
         console.warn('Asqav signing failed: missing signature_id (fail-open)');
         return null;
@@ -52,11 +68,7 @@ class AsqavClient {
 
   async preflight(actionType) {
     try {
-      const res = await fetch(`${this.baseUrl}/agents/${this.agentId}/preflight`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': this.apiKey },
-        body: JSON.stringify({ action_type: actionType })
-      });
+      const res = await this.post(`/agents/${encodeURIComponent(this.agentId)}/preflight`, { action_type: actionType });
       if (!res.ok) {
         if (this.failClosed) {
           console.warn(`Asqav preflight unavailable (HTTP ${res.status}) - blocking, returning cleared=false`);
@@ -65,16 +77,23 @@ class AsqavClient {
         console.warn(`Asqav preflight unavailable (HTTP ${res.status}) - skipping, returning cleared=true`);
         return { cleared: true, explanation: `Preflight unavailable (HTTP ${res.status}), fail-open` };
       }
-      const data = await res.json();
+      let data;
+      try {
+        data = await readJson(res, 'Asqav preflight failed');
+      } catch (err) {
+        console.warn('Asqav preflight response unreadable - blocking, returning cleared=false:', err.message);
+        return { cleared: false, explanation: 'Blocked: preflight response unreadable, fail-closed' };
+      }
       if (typeof data?.cleared !== 'boolean') {
         console.warn('Asqav preflight response missing cleared verdict - blocking, returning cleared=false');
         return { ...data, cleared: false, explanation: data?.explanation || 'Blocked: preflight response missing cleared verdict, fail-closed' };
       }
       const decision = [data.policyDecision, data.policy_decision, data.decision]
-        .find((v) => v !== undefined && String(v).toLowerCase() !== 'permit');
+        .find((v) => v !== undefined && !isPermit(v));
       if (decision !== undefined) {
-        console.warn(`Asqav preflight policy decision ${String(decision)} - blocking, returning cleared=false`);
-        return { ...data, cleared: false, explanation: data.explanation || `Blocked by policy decision: ${String(decision)}` };
+        const shown = typeof decision === 'string' ? decision : JSON.stringify(decision);
+        console.warn(`Asqav preflight policy decision ${shown} - blocking, returning cleared=false`);
+        return { ...data, cleared: false, explanation: data.explanation || `Blocked by policy decision: ${shown}` };
       }
       return data;
     } catch (err) {
@@ -85,6 +104,14 @@ class AsqavClient {
       console.warn('Asqav preflight unavailable - skipping, returning cleared=true:', err.message);
       return { cleared: true, explanation: 'Preflight unavailable, fail-open' };
     }
+  }
+}
+
+async function readJson(res, what) {
+  try {
+    return await res.json();
+  } catch (err) {
+    throw new Error(`${what}: unreadable answer (${err.message})`, { cause: err });
   }
 }
 
