@@ -111,3 +111,163 @@ describe('short fuzz run', () => {
     });
   }
 });
+
+const ignoreRefusedSigns = (client, prev, next, ignored) => {
+  for (const task of next || []) {
+    const before = (prev || []).find((t) => t.id === task.id);
+    if (before && before.status !== task.status) {
+      client.sign('task:transition', { task_id: task.id, from: before.status, to: task.status })
+        .then(() => {}, (err) => { ignored.push(err); });
+    }
+  }
+};
+
+const makeBrokenMiddleware = (ignored = []) => (client) => (config) => (set, get, api) => config((args) => {
+  const prev = get().tasks;
+  set(args);
+  ignoreRefusedSigns(client, prev, get().tasks, ignored);
+}, get, api);
+
+const makeBrokenSubscribe = (ignored = []) => (team, client) => {
+  const store = team.useStore();
+  store.subscribe(
+    (state) => state.tasks,
+    (tasks, prevTasks) => ignoreRefusedSigns(client, prevTasks, tasks, ignored)
+  );
+};
+
+class BrokenPreflightClient extends AsqavClient {
+  async preflight() { return { cleared: true }; }
+}
+
+class BrokenInitClient extends AsqavClient {
+  async init() { return this; }
+}
+
+class BrokenSignClient extends AsqavClient {
+  async sign() { return { signature_id: true }; }
+}
+
+class BrokenSignThrowsClient extends AsqavClient {
+  async sign() { throw new Error('Asqav refused'); }
+}
+
+class BrokenSignNullClient extends AsqavClient {
+  async sign() { return null; }
+}
+
+class BrokenRawErrorClient extends AsqavClient {
+  async init() { throw new SyntaxError('unexpected token'); }
+}
+
+class BrokenHangClient extends AsqavClient {
+  init() { return new Promise(() => {}); }
+}
+
+describe('NEGCTL: fuzz oracles flag planted broken subjects', () => {
+  const refusedBoard = (through) => ({
+    through,
+    boards: [
+      [{ id: 't1', status: 'TODO', agent: { name: 'a' } }],
+      [{ id: 't1', status: 'DONE', agent: { name: 'a' } }]
+    ],
+    order: [0],
+    signs: [false],
+    early: [1]
+  });
+
+  it('NEGCTL tasks.run flags a middleware that ignores refused signs', async () => {
+    const ignored = [];
+    const rule = await TARGETS.tasks.run(refusedBoard('middleware'), {
+      createAsqavMiddleware: makeBrokenMiddleware(ignored)
+    });
+    assert.strictEqual(rule, 'a task is left on a status that was never signed');
+    assert.strictEqual(ignored.length, 1);
+  });
+
+  it('NEGCTL tasks.run flags a subscriber that ignores refused signs', async () => {
+    const ignored = [];
+    const rule = await TARGETS.tasks.run(refusedBoard('subscribe'), {
+      subscribeToTeam: makeBrokenSubscribe(ignored)
+    });
+    assert.strictEqual(rule, 'a task is left on a status that was never signed');
+    assert.strictEqual(ignored.length, 1);
+  });
+
+  it('NEGCTL tasks.run flags a store write that throws', async () => {
+    const throwingMiddleware = () => (config) => (set, get, api) => config(() => {
+      throw new TypeError('write failed');
+    }, get, api);
+    const rule = await TARGETS.tasks.run(refusedBoard('middleware'), {
+      createAsqavMiddleware: throwingMiddleware
+    });
+    assert.strictEqual(rule, 'the store write threw TypeError');
+  });
+
+  it('NEGCTL short fuzz run (tasks) flags planted broken subjects', async () => {
+    const ignored = [];
+    const { executions, findings } = await fuzz('tasks', {
+      runs: 200,
+      seed: 1224,
+      subject: {
+        createAsqavMiddleware: makeBrokenMiddleware(ignored),
+        subscribeToTeam: makeBrokenSubscribe(ignored)
+      }
+    });
+    assert.strictEqual(executions, 200);
+    assert.ok(ignored.length > 0);
+    assert.ok(findings.some((f) => f.rule === 'a task is left on a status that was never signed'));
+  });
+
+  it('NEGCTL client.run flags planted broken client subjects across oracles', async () => {
+    assert.strictEqual(
+      await TARGETS.client.run(FOUND['preflight: decision is a list'], { AsqavClient: BrokenPreflightClient }),
+      'cleared against the policy decision'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(FOUND['preflight: truncated JSON'], { AsqavClient: BrokenPreflightClient }),
+      'cleared by an answer that does not clear'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(answer('preflight', '', { status: 503, failClosed: true }), { AsqavClient: BrokenPreflightClient }),
+      'cleared without an answer'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(FOUND['init: no agent id'], { AsqavClient: BrokenInitClient }),
+      'init succeeded without an agent id'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(FOUND['sign: signature id is true'], { AsqavClient: BrokenSignClient }),
+      'sign counted an answer without a signature id as signed'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(answer('sign', '{}', { failClosed: false }), { AsqavClient: BrokenSignThrowsClient }),
+      'sign threw although failClosed is false'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(answer('sign', '{}', { failClosed: true }), { AsqavClient: BrokenSignNullClient }),
+      'sign returned null although failClosed is true'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(FOUND['init: HTML'], { AsqavClient: BrokenRawErrorClient }),
+      'raw SyntaxError instead of an Asqav message'
+    );
+    assert.strictEqual(
+      await TARGETS.client.run(FOUND['init: the server never answers'], { AsqavClient: BrokenHangClient }),
+      'no result while the server does not answer'
+    );
+  });
+
+  it('NEGCTL short fuzz run (client) flags a planted broken client', async () => {
+    const { executions, findings } = await fuzz('client', {
+      runs: 1500,
+      seed: 1224,
+      subject: { AsqavClient: BrokenPreflightClient }
+    });
+    const rules = new Set(findings.map((f) => f.rule));
+    assert.strictEqual(executions, 1500);
+    assert.ok(rules.has('cleared against the policy decision'));
+    assert.ok(rules.has('cleared by an answer that does not clear'));
+    assert.ok(rules.has('cleared without an answer'));
+  });
+});

@@ -69,8 +69,9 @@ function parsed({ transport, status, body }) {
   if (transport !== 'answer' || status < 200 || status > 299) return undefined;
   try {
     return JSON.parse(new TextDecoder().decode(Buffer.from(body, 'base64')));
-  } catch {
-    return undefined;
+  } catch (err) {
+    if (err instanceof SyntaxError || err instanceof RangeError) return undefined;
+    throw err;
   }
 }
 
@@ -90,8 +91,9 @@ const permitted = (v) => v === undefined || (typeof v === 'string' && v.toLowerC
 
 const client = {
   make: (r) => ({ call: r.pick(['init', 'sign', 'preflight']), failClosed: r.next() < 0.5, ...randomAnswer(r) }),
-  async run(input) {
-    const c = new AsqavClient({ apiKey: 'sk_test', failClosed: input.failClosed, timeoutMs: 20 });
+  async run(input, subject = {}) {
+    const Client = subject.AsqavClient ?? AsqavClient;
+    const c = new Client({ apiKey: 'sk_test', failClosed: input.failClosed, timeoutMs: 20 });
     if (input.call !== 'init') c.agentId = 'agent-1';
     const realFetch = global.fetch;
     global.fetch = answering(input);
@@ -155,7 +157,9 @@ const tasks = {
       early: Array.from({ length: 7 }, () => r.int(4))
     };
   },
-  async run({ through, boards, order, signs, early }) {
+  async run({ through, boards, order, signs, early }, subject = {}) {
+    const middleware = subject.createAsqavMiddleware ?? createAsqavMiddleware;
+    const subscribe = subject.subscribeToTeam ?? subscribeToTeam;
     const store = memoryStore(boards[0]);
     const open = [];
     const signed = new Map(boards[0].map((t) => [t.id, [t.status]]));
@@ -165,9 +169,9 @@ const tasks = {
     };
     let write = (partial) => store.setState(partial);
     if (through === 'subscribe') {
-      subscribeToTeam({ useStore: () => store }, signer);
+      subscribe({ useStore: () => store }, signer);
     } else {
-      createAsqavMiddleware(signer)((set) => { write = set; return {}; })((p) => store.set(p), store.getState, {});
+      middleware(signer)((set) => { write = set; return {}; })((p) => store.set(p), store.getState, {});
     }
     let turn = 0;
     const endOne = async () => {
@@ -196,7 +200,7 @@ const tasks = {
 
 const TARGETS = { client, tasks };
 
-async function fuzz(name, { seconds = Infinity, runs = Infinity, seed = 1224 } = {}) {
+async function fuzz(name, { seconds = Infinity, runs = Infinity, seed = 1224, subject } = {}) {
   const target = TARGETS[name];
   const r = rng(seed);
   const end = Date.now() + seconds * 1000;
@@ -212,7 +216,7 @@ async function fuzz(name, { seconds = Infinity, runs = Infinity, seed = 1224 } =
     while (executions < runs && Date.now() < end) {
       const input = target.make(r);
       const before = rejections.length;
-      const broken = await target.run(input) || (rejections.length > before ? 'unhandled rejection' : null);
+      const broken = await target.run(input, subject) || (rejections.length > before ? 'unhandled rejection' : null);
       executions += 1;
       if (executions % 200 === 0) await new Promise(setImmediate);
       if (!broken) continue;
